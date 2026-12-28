@@ -10,6 +10,8 @@ import unittest
 
 from schema_gate import scan_sql_text
 
+from sql_rewrite_scorecard.tokens import extract_clause_slices, format_tokens, tokenize_sql
+
 
 def _issue_115_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(":memory:")
@@ -65,6 +67,7 @@ class TestJoinOn3VLRules(unittest.TestCase):
             "SELECT u.id FROM users u LEFT OUTER JOIN orders o ON o.id = o.id RIGHT JOIN users v ON v.id = NULL",
             "SELECT u.id FROM users u FULL OUTER JOIN orders o ON o.id = o.id INNER JOIN users v ON v.id = NULL",
             "SELECT u.id FROM users u JOIN orders o ON o.id = o.id CROSS JOIN users v",
+            "SELECT u.id FROM users u JOIN orders o ON o.id = o.id NATURAL JOIN users v",
             "SELECT u.id FROM users u JOIN orders o ON o.id = o.id, users v WHERE v.id = NULL",
         )
         for sql in queries:
@@ -73,6 +76,119 @@ class TestJoinOn3VLRules(unittest.TestCase):
                 self.assertEqual(len(r10), 1)
                 self.assertFalse(r10[0].allowed)
                 self.assertEqual(r10[0].outer_column, "o.id")
+
+    def test_extract_clause_slices_on_stops_at_join_modifiers(self) -> None:
+        cases = (
+            (
+                "SELECT u.id FROM users u JOIN orders o ON o.id = o.id JOIN users v ON v.id = u.id;",
+                ["o.id = o.id", "v.id = u.id"],
+            ),
+            (
+                "SELECT u.id FROM users u JOIN orders o ON o.id = o.id LEFT JOIN users v ON v.id = u.id",
+                ["o.id = o.id", "v.id = u.id"],
+            ),
+            (
+                "SELECT u.id FROM users u JOIN orders o ON o.id = o.id LEFT OUTER JOIN users v ON v.id = u.id",
+                ["o.id = o.id", "v.id = u.id"],
+            ),
+            (
+                "SELECT u.id FROM users u JOIN orders o ON o.id = o.id RIGHT JOIN users v ON v.id = u.id",
+                ["o.id = o.id", "v.id = u.id"],
+            ),
+            (
+                "SELECT u.id FROM users u JOIN orders o ON o.id = o.id RIGHT OUTER JOIN users v ON v.id = u.id",
+                ["o.id = o.id", "v.id = u.id"],
+            ),
+            (
+                "SELECT u.id FROM users u JOIN orders o ON o.id = o.id FULL JOIN users v ON v.id = u.id",
+                ["o.id = o.id", "v.id = u.id"],
+            ),
+            (
+                "SELECT u.id FROM users u JOIN orders o ON o.id = o.id FULL OUTER JOIN users v ON v.id = u.id",
+                ["o.id = o.id", "v.id = u.id"],
+            ),
+            (
+                "SELECT u.id FROM users u JOIN orders o ON o.id = o.id INNER JOIN users v ON v.id = u.id",
+                ["o.id = o.id", "v.id = u.id"],
+            ),
+            (
+                "SELECT u.id FROM users u JOIN orders o ON o.id = o.id CROSS JOIN users v",
+                ["o.id = o.id"],
+            ),
+            (
+                "SELECT u.id FROM users u JOIN orders o ON o.id = o.id NATURAL JOIN users v",
+                ["o.id = o.id"],
+            ),
+            (
+                "SELECT u.id FROM users u JOIN orders o ON o.id = o.id NATURAL LEFT OUTER JOIN users v",
+                ["o.id = o.id"],
+            ),
+            (
+                "SELECT u.id FROM users u JOIN orders o ON o.id = o.id NATURAL RIGHT JOIN users v",
+                ["o.id = o.id"],
+            ),
+            (
+                "SELECT u.id FROM users u JOIN orders o ON o.id = o.id NATURAL FULL OUTER JOIN users v",
+                ["o.id = o.id"],
+            ),
+            (
+                "SELECT u.id FROM users u JOIN orders o ON o.id = o.id NATURAL INNER JOIN users v",
+                ["o.id = o.id"],
+            ),
+            (
+                "SELECT u.id FROM users u LEFT JOIN orders o ON LEFT(o.note, 1) = RIGHT(o.note, 1) "
+                "INNER JOIN users v ON v.id = u.id WHERE u.id = 1",
+                ["LEFT(o.note, 1) = RIGHT(o.note, 1)", "v.id = u.id"],
+            ),
+            (
+                "SELECT u.id FROM users u JOIN orders o ON o.id IN (SELECT a.id FROM a JOIN b ON a.id = b.id) "
+                "LEFT JOIN users v ON v.id = u.id",
+                ["o.id IN (SELECT a.id FROM a JOIN b ON a.id = b.id)", "v.id = u.id"],
+            ),
+        )
+        for sql, expected in cases:
+            with self.subTest(sql=sql):
+                slices = extract_clause_slices(tokenize_sql(sql), frozenset({"ON"}))
+                self.assertEqual([format_tokens(clause) for clause in slices], expected)
+
+    def test_chained_join_on_rules_10_15_16(self) -> None:
+        sql_r15_r16 = (
+            "SELECT u.id FROM users u "
+            "JOIN orders o ON o.user_id IS u.id "
+            "LEFT JOIN users v ON v.id = NULL "
+            "RIGHT JOIN orders o2 ON o2.id = o2.id "
+            "NATURAL JOIN users w"
+        )
+        r10 = scan_sql_text(self.conn, sql_r15_r16, rules="rule10")
+        self.assertEqual(len(r10), 1)
+        self.assertFalse(r10[0].allowed)
+        self.assertEqual(r10[0].outer_column, "o2.id")
+
+        r15 = scan_sql_text(self.conn, sql_r15_r16, rules="rule15")
+        self.assertEqual(len(r15), 1)
+        self.assertFalse(r15[0].allowed)
+        self.assertEqual(r15[0].outer_column, "o.user_id")
+
+        r16 = scan_sql_text(self.conn, sql_r15_r16, rules="rule16")
+        self.assertEqual(len(r16), 1)
+        self.assertFalse(r16[0].allowed)
+        self.assertEqual(r16[0].outer_column, "v.id")
+
+        sql_chained_15_16 = (
+            "SELECT u.id FROM users u "
+            "INNER JOIN orders o ON o.id = NULL "
+            "FULL OUTER JOIN users v ON v.id IS u.id "
+            "CROSS JOIN orders o2"
+        )
+        r15_b = scan_sql_text(self.conn, sql_chained_15_16, rules="rule15")
+        self.assertEqual(len(r15_b), 1)
+        self.assertFalse(r15_b[0].allowed)
+        self.assertEqual(r15_b[0].outer_column, "v.id")
+
+        r16_b = scan_sql_text(self.conn, sql_chained_15_16, rules="rule16")
+        self.assertEqual(len(r16_b), 1)
+        self.assertFalse(r16_b[0].allowed)
+        self.assertEqual(r16_b[0].outer_column, "o.id")
 
     def test_rule15_is_distinct_from_in_join_on(self) -> None:
         blocked = scan_sql_text(
